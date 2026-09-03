@@ -15,33 +15,154 @@
 # 4. metrics
 # /------------------------------------------------------------/
 
+from __future__ import annotations
+
 ## 1. Imports
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 from scipy.spatial import KDTree
 from collections import deque
 from functools import reduce
 import heapq
 
 ## 2. Graph Generation Helpers
-def knn_graph(grid:np.array,k:int=4):
-    tree = KDTree(grid)
-    _, idx = tree.query(grid,k+1) # 4 nearest neighbors by default, excluding self
-    edges = [[(s,j[i]),(j[i],s)] for s,j in zip(idx[:,0],idx[:,1:]) for i in range(j.shape[0])]
-    edges = np.unique(np.array(edges).reshape(-1,2),axis=0)
-    return edges
+def _as_points(grid: ArrayLike) -> NDArray[np.float64]:
+    """Validate and normalize a collection of 2D graph nodes."""
+    points = np.asarray(grid, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError(f"grid must have shape [N, 2]; got {points.shape}.")
+    if not np.all(np.isfinite(points)):
+        raise ValueError("grid contains NaN or infinite coordinates.")
+    return points
+
+
+def knn_graph(
+    grid: ArrayLike,
+    k: int = 4,
+    *,
+    max_distance: float | None = None,
+    bidirectional: bool = True,
+) -> NDArray[np.int64]:
+    """Build a k-nearest-neighbour graph for arbitrary 2D points.
+
+    The returned edge array has shape ``[E, 2]``. By default reverse edges are
+    included because the centrality helpers in this module consume adjacency
+    lists. ``max_distance`` prevents links across gaps in DIC data or other
+    sparse point clouds.
+    """
+    points = _as_points(grid)
+    n_points = len(points)
+    if n_points < 2:
+        return np.empty((0, 2), dtype=np.int64)
+    if k < 1:
+        raise ValueError("k must be at least 1.")
+    if max_distance is not None and max_distance <= 0:
+        raise ValueError("max_distance must be greater than zero.")
+
+    neighbor_count = min(int(k), n_points - 1)
+    distances, indices = KDTree(points).query(points, k=neighbor_count + 1)
+    sources = np.repeat(np.arange(n_points), neighbor_count)
+    targets = np.asarray(indices[:, 1:]).reshape(-1)
+    neighbor_distances = np.asarray(distances[:, 1:]).reshape(-1)
+
+    valid = targets < n_points
+    if max_distance is not None:
+        valid &= neighbor_distances <= max_distance
+    edges = np.column_stack((sources[valid], targets[valid])).astype(np.int64)
+
+    if bidirectional and len(edges):
+        edges = np.row_stack((edges, edges[:, ::-1]))
+    if not len(edges):
+        return np.empty((0, 2), dtype=np.int64)
+    return np.unique(edges, axis=0)
+
+
+def grid_graph(
+    mask: ArrayLike,
+    connectivity: int = 8,
+    *,
+    bidirectional: bool = True,
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Build a graph from selected cells of a regular 2D measurement grid.
+
+    This is the preferred graph builder for thresholded DIC fields. Nodes are
+    returned as ``[row, column]`` indices in NumPy's normal row-major order.
+    Edges only join adjacent selected cells, so spatially close crack branches
+    are not connected unless they touch in the source grid.
+    """
+    selected = np.asarray(mask, dtype=bool)
+    if selected.ndim != 2:
+        raise ValueError(f"mask must be a 2D array; got {selected.shape}.")
+    if connectivity not in (4, 8):
+        raise ValueError("connectivity must be either 4 or 8.")
+
+    indices = np.argwhere(selected).astype(np.int64)
+    if not len(indices):
+        return indices, np.empty((0, 2), dtype=np.int64)
+
+    node_ids = np.full(selected.shape, -1, dtype=np.int64)
+    node_ids[selected] = np.arange(len(indices), dtype=np.int64)
+    offsets = [(0, 1), (1, 0)]
+    if connectivity == 8:
+        offsets.extend(((1, 1), (1, -1)))
+
+    edge_parts: list[NDArray[np.int64]] = []
+    n_rows, n_columns = selected.shape
+    for row_offset, column_offset in offsets:
+        source_rows = slice(0, n_rows - row_offset)
+        target_rows = slice(row_offset, n_rows)
+        if column_offset >= 0:
+            source_columns = slice(0, n_columns - column_offset)
+            target_columns = slice(column_offset, n_columns)
+        else:
+            source_columns = slice(-column_offset, n_columns)
+            target_columns = slice(0, n_columns + column_offset)
+
+        source_ids = node_ids[source_rows, source_columns]
+        target_ids = node_ids[target_rows, target_columns]
+        connected = (source_ids >= 0) & (target_ids >= 0)
+        if np.any(connected):
+            edge_parts.append(
+                np.column_stack((source_ids[connected], target_ids[connected]))
+            )
+
+    if not edge_parts:
+        return indices, np.empty((0, 2), dtype=np.int64)
+
+    edges = np.row_stack(edge_parts).astype(np.int64, copy=False)
+    if bidirectional:
+        edges = np.row_stack((edges, edges[:, ::-1]))
+    return indices, np.unique(edges, axis=0)
 
 def adjacency_matrix(grid:np.array,edges:np.array):
-    adj = [[] for _ in range(grid.shape[0])]
-    for u, v in edges:
+    points = _as_points(grid)
+    edge_array = _as_edges(edges, len(points))
+    adj = [[] for _ in range(points.shape[0])]
+    for u, v in edge_array:
         adj[u].append(v)
     return adj
 
 def adjacency_matrix_w(grid:np.array,edges:np.array):
-    edge_weights = np.linalg.norm(grid[edges[:,1]] - grid[edges[:,0]],axis=1)
-    adj = [[] for _ in range(grid.shape[0])]
-    for (u, v), w in zip(edges, edge_weights):
+    points = _as_points(grid)
+    edge_array = _as_edges(edges, len(points))
+    edge_weights = np.linalg.norm(
+        points[edge_array[:,1]] - points[edge_array[:,0]], axis=1
+    )
+    adj = [[] for _ in range(points.shape[0])]
+    for (u, v), w in zip(edge_array, edge_weights):
         adj[u].append((v, w))
     return adj
+
+
+def _as_edges(edges: ArrayLike, n_points: int) -> NDArray[np.int64]:
+    edge_array = np.asarray(edges, dtype=np.int64)
+    if edge_array.size == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    if edge_array.ndim != 2 or edge_array.shape[1] != 2:
+        raise ValueError(f"edges must have shape [E, 2]; got {edge_array.shape}.")
+    if edge_array.min() < 0 or edge_array.max() >= n_points:
+        raise ValueError("edges contain a node index outside the grid.")
+    return edge_array
 
 def delaunay():
     #TODO: use SciPy delaunay triangulation to make graph
@@ -415,19 +536,30 @@ def brandes_approx(adj:np.array,k:int=256,normalized:bool=True):
 
 ## 4. Metrics
 def centrality(grid:np.array,edges:np.array,metric:str='degree',scale:str='linear',percentile:float=95):
+    points = _as_points(grid)
+    edge_array = _as_edges(edges, len(points))
+    if not len(points):
+        return np.empty(0, dtype=float)
     if metric == 'degree':
-        in_degree = [np.argwhere(edges[:,1]==i).shape[0] for i,_ in enumerate(grid)]
-        out_degree = [np.argwhere(edges[:,0]==i).shape[0] for i,_ in enumerate(grid)]
-        cent_u = np.array(in_degree)+np.array(out_degree)
-        cent = cent_u/grid.shape[0]
-    if metric == 'closeness':
-        cent = closeness(grid,edges,weighted=False)
-    if metric == 'closeness_w':
-        cent = closeness(grid,edges,weighted=True)
-    if metric == 'betweenness':
-        cent = betweenness(grid,edges,weighted=False)
-    if metric == 'betweenness_w':
-        cent = betweenness(grid,edges,weighted=True)
+        cent = np.bincount(edge_array[:, 0], minlength=len(points)).astype(float)
+    elif metric == 'closeness':
+        cent = closeness(points, edge_array, weighted=False)
+    elif metric == 'closeness_w':
+        cent = closeness(points, edge_array, weighted=True)
+    elif metric == 'betweenness':
+        cent = betweenness(points, edge_array, weighted=False)
+    elif metric == 'betweenness_w':
+        cent = betweenness(points, edge_array, weighted=True)
+    else:
+        raise ValueError(
+            "metric must be one of 'degree', 'closeness', 'closeness_w', "
+            "'betweenness', or 'betweenness_w'."
+        )
+
+    if scale not in {'linear', 'log', 'sqrt'}:
+        raise ValueError("scale must be one of 'linear', 'log', or 'sqrt'.")
+    if not 50 <= percentile <= 100:
+        raise ValueError("percentile must be between 50 and 100.")
 
     # eliminate values outside percentile
     up = np.percentile(cent,percentile)
@@ -437,14 +569,16 @@ def centrality(grid:np.array,edges:np.array,metric:str='degree',scale:str='linea
     #normalize centrality
     # scale: 'linear', 'log', 'sqrt'
     if scale == 'linear':
-        return (cent-cent.min())/(cent.max()-cent.min())
+        transformed = cent
     if scale == 'log':
-        cent = cent-(cent.min()-1)
-        cent = np.log(cent)
-        return (cent-cent.min())/(cent.max()-cent.min())
+        transformed = np.log(cent - cent.min() + 1)
     if scale == 'sqrt':
-        cent = np.sqrt(cent)
-        return (cent-cent.min())/(cent.max()-cent.min())
+        transformed = np.sqrt(cent - cent.min())
+
+    value_range = transformed.max() - transformed.min()
+    if value_range == 0:
+        return np.zeros_like(transformed, dtype=float)
+    return (transformed - transformed.min()) / value_range
 # centrality: eigenvector, harmonic, Katz, Laplacian
 # view_depth
 # view_integration

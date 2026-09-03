@@ -18,7 +18,6 @@
 ## 1. Imports
 import numpy as np
 from scipy.spatial import KDTree
-from src.m2d_segments_angle import visibility_area_np
 from scipy.ndimage import gaussian_filter, sobel
 import skfmm
 
