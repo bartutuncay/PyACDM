@@ -1,6 +1,6 @@
 # Running PyACDM from source
 
-[PyACDM](../README.md) · [Command line](../PYACDM.md)
+[PyACDM documentation](index.md)
 
 ## Python setup
 
@@ -18,7 +18,7 @@ Run `python -m pyacdm gui` to open the monitor. Use `batch` or `watch` for comma
 
 ## Source layout
 
-| Module in [src/pyacdm](../src/pyacdm) | Responsibility |
+| Module in `src/pyacdm` | Responsibility |
 | --- | --- |
 | `__main__.py`, `settings.py` | Commands and analysis parameters |
 | `vic.py`, `realtime.py` | DIC input, load data and file monitoring |
@@ -29,7 +29,7 @@ Run `python -m pyacdm gui` to open the monitor. Use `batch` or `watch` for comma
 
 ## Tests
 
-In the same environment, run the [test suite](../tests) with the Qt display disabled.
+In the same environment, run the test suite with the Qt display disabled.
 
 ```powershell
 python -m pip install pytest scikit-image

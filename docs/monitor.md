@@ -1,6 +1,6 @@
 # Reading the monitor
 
-[PyACDM](../README.md) · [VIC files](../PYACDM.md) · [Results](reference.md)
+[PyACDM documentation](index.md)
 
 ## Inspect a stage
 
