@@ -1,0 +1,7 @@
+numpy
+scipy
+h5py
+tifffile
+Pillow
+PySide6
+pyqtgraph
